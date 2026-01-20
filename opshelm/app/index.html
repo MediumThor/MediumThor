@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" type="image/svg+xml" href="/vite.svg" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>OpsHelm</title>
+    <script>
+      // Prevent color-scheme flash before React mounts (Mantine key).
+      (function () {
+        try {
+          var key = 'mantine-color-scheme';
+          var value = localStorage.getItem(key);
+          var systemDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+          var resolved = value === 'dark' || value === 'light' ? value : systemDark ? 'dark' : 'light';
+          document.documentElement.setAttribute('data-mantine-color-scheme', resolved);
+        } catch (e) {
+          // ignore
+        }
+      })();
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

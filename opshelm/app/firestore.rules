@@ -1,0 +1,167 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function isSelf(uid) {
+      return signedIn() && request.auth.uid == uid;
+    }
+
+    // IMPORTANT: avoid recursive rules checks.
+    // Membership doc reads must NOT depend on `isMember(shopId)` (which itself checks membership).
+    function isMember(shopId) {
+      return signedIn() && exists(/databases/$(database)/documents/shops/$(shopId)/members/$(request.auth.uid));
+    }
+
+    function role(shopId) {
+      // Safe because reading your own membership doc is allowed explicitly below.
+      return get(/databases/$(database)/documents/shops/$(shopId)/members/$(request.auth.uid)).data.role;
+    }
+
+    function isOwner(shopId) {
+      return isMember(shopId) && role(shopId) == 'Owner';
+    }
+
+    function isOwnerOrLead(shopId) {
+      return isMember(shopId) && (role(shopId) in ['Owner', 'Lead']);
+    }
+
+    function isValidRole(r) {
+      return r in ['Owner', 'Lead', 'Contributor'];
+    }
+
+    function userIdentity(uid) {
+      return get(/databases/$(database)/documents/userIdentities/$(uid)).data;
+    }
+
+    // --- Users ---
+    match /userIdentities/{uid} {
+      allow read: if isSelf(uid);
+      allow create: if isSelf(uid) && request.resource.data.uid == uid;
+      // Allow user to set/maintain a single primary shop (pilot constraint).
+      allow update: if isSelf(uid)
+        && request.resource.data.uid == uid
+        // don't allow changing primaryShopId once set (only allow setting from null)
+        && (
+          !(request.resource.data.keys().hasAny(['primaryShopId']))
+          || (
+            // if it exists, it must be unchanged
+            (resource.data.primaryShopId == request.resource.data.primaryShopId)
+            // or setting it for the first time
+            || (resource.data.primaryShopId == null && request.resource.data.primaryShopId is string)
+          )
+        );
+      allow delete: if false;
+    }
+
+    // --- Shops + memberships ---
+    match /shops/{shopId} {
+      allow read: if isMember(shopId);
+      // Create a shop only if the same transaction also creates the owner's membership.
+      allow create: if signedIn()
+        && request.resource.data.createdByUid == request.auth.uid
+        && request.resource.data.name is string
+        && request.resource.data.nameKey == shopId
+        && existsAfter(/databases/$(database)/documents/shops/$(shopId)/members/$(request.auth.uid))
+        && getAfter(/databases/$(database)/documents/shops/$(shopId)/members/$(request.auth.uid)).data.role == 'Owner';
+      // Keep it conservative for now (avoid ERP/admin surface area).
+      allow update, delete: if false;
+
+      match /members/{uid} {
+        // Let a user read their own membership doc (needed for collectionGroup query + role checks).
+        // Use `resource.data.uid` so the collectionGroup query `where('uid','==',auth.uid)` can be authorized.
+        allow read: if (signedIn() && resource.data.uid == request.auth.uid) || isOwnerOrLead(shopId);
+        // Allow a user to create their own membership doc only in two cases:
+        // 1) Shop creation: role must be Owner and shop.createdByUid is the user.
+        // 2) Invite redemption: must reference a valid invite, and the invite must be decremented in the same transaction.
+        allow create: if isSelf(uid)
+          && request.resource.data.uid == uid
+          && request.resource.data.shopId == shopId
+          && isValidRole(request.resource.data.role)
+          && request.resource.data.createdAt is timestamp
+          && (
+            (
+              request.resource.data.role == 'Owner'
+              // Shop is being created in the same transaction, so we must use getAfter().
+              && getAfter(/databases/$(database)/documents/shops/$(shopId)).data.createdByUid == request.auth.uid
+            )
+            || (
+              // Invite-based join
+              request.resource.data.joinedViaInviteId is string
+              && exists(/databases/$(database)/documents/invites/$(request.resource.data.joinedViaInviteId))
+              && get(/databases/$(database)/documents/invites/$(request.resource.data.joinedViaInviteId)).data.shopId == shopId
+              && get(/databases/$(database)/documents/invites/$(request.resource.data.joinedViaInviteId)).data.role == request.resource.data.role
+              && get(/databases/$(database)/documents/invites/$(request.resource.data.joinedViaInviteId)).data.revoked == false
+              && get(/databases/$(database)/documents/invites/$(request.resource.data.joinedViaInviteId)).data.usesRemaining > 0
+              && get(/databases/$(database)/documents/invites/$(request.resource.data.joinedViaInviteId)).data.expiresAt > request.time
+              // ensure the invite was decremented in the same transaction
+              && getAfter(/databases/$(database)/documents/invites/$(request.resource.data.joinedViaInviteId)).data.usesRemaining
+                == get(/databases/$(database)/documents/invites/$(request.resource.data.joinedViaInviteId)).data.usesRemaining - 1
+            )
+          );
+
+        // No client-side role changes.
+        allow update: if false;
+
+        // Owner can remove (terminate access) by deleting the membership doc.
+        // This immediately removes all shop access for that user.
+        allow delete: if isOwner(shopId);
+      }
+    }
+
+    // --- Invites ---
+    match /invites/{inviteId} {
+      // Created by Owner/Lead of the target shop.
+      allow create: if signedIn()
+        && request.resource.data.shopId is string
+        && isOwnerOrLead(request.resource.data.shopId)
+        && isValidRole(request.resource.data.role)
+        && request.resource.data.usesRemaining is int
+        && request.resource.data.usesRemaining > 0
+        && request.resource.data.revoked == false
+        && request.resource.data.createdByUid == request.auth.uid
+        && request.resource.data.createdAt is timestamp
+        && request.resource.data.expiresAt is timestamp
+        && request.resource.data.expiresAt > request.time;
+
+      // Signed-in users can fetch an invite by code to redeem it.
+      allow get: if signedIn();
+
+      // Don’t allow broad listing of invites.
+      allow list: if false;
+
+      allow update: if signedIn()
+        && (
+          // redeem decrement
+          (
+            request.resource.data.shopId == resource.data.shopId
+            && request.resource.data.role == resource.data.role
+            && request.resource.data.createdByUid == resource.data.createdByUid
+            && request.resource.data.createdAt == resource.data.createdAt
+            && request.resource.data.expiresAt == resource.data.expiresAt
+            && request.resource.data.usesRemaining == resource.data.usesRemaining - 1
+            && resource.data.revoked == false
+            && request.resource.data.revoked == false
+            && resource.data.expiresAt > request.time
+          )
+          // revoke
+          || (
+            isOwnerOrLead(resource.data.shopId)
+            && request.resource.data.shopId == resource.data.shopId
+            && request.resource.data.role == resource.data.role
+            && request.resource.data.createdByUid == resource.data.createdByUid
+            && request.resource.data.createdAt == resource.data.createdAt
+            && request.resource.data.expiresAt == resource.data.expiresAt
+            && request.resource.data.usesRemaining == resource.data.usesRemaining
+            && request.resource.data.revoked == true
+          )
+        );
+
+      allow delete: if false;
+    }
+  }
+}
+

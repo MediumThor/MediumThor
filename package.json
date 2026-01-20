@@ -1,0 +1,12 @@
+{
+  "name": "opshelm",
+  "private": true,
+  "workspaces": ["opshelm/app"],
+  "scripts": {
+    "dev": "npm --prefix opshelm/app run dev",
+    "build": "npm --prefix opshelm/app run build",
+    "lint": "npm --prefix opshelm/app run lint",
+    "preview": "npm --prefix opshelm/app run preview"
+  }
+}
+
